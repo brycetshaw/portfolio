@@ -1,0 +1,81 @@
+---
+import '../styles/global.css';
+import ThemeToggle from '../components/ThemeToggle';
+
+interface Props { title?: string; description?: string; nav?: boolean }
+const { title, description = 'Bryce Shaw: software engineer for platform, DevOps and full stack work, based in Canmore, Alberta.', nav = true } = Astro.props;
+const fullTitle = title ? `${title} · Bryce Shaw` : 'Bryce Shaw';
+const path = Astro.url.pathname;
+const links = [
+  { href: '/#projects', label: 'Projects' },
+  { href: '/photos/', label: 'Photography' },
+  { href: '/resume/', label: 'Resume' },
+];
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{fullTitle}</title>
+  <meta name="description" content={description} />
+  <meta property="og:title" content={fullTitle} />
+  <meta property="og:description" content={description} />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <script is:inline>
+    try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
+  </script>
+</head>
+<body>
+  {nav && (
+    <header class="topbar no-print">
+      <div class="wrap topbar-inner">
+        <a href="/" class="brand">Bryce Shaw</a>
+        <nav aria-label="Main">
+          {links.map((l) => <a href={l.href} aria-current={path.startsWith(l.href) ? 'page' : undefined}>{l.label}</a>)}
+          <ThemeToggle client:load />
+        </nav>
+      </div>
+    </header>
+  )}
+  <slot />
+  <script>
+    // Render ```mermaid blocks in the browser, in the current theme. Only loads mermaid on pages that use it.
+    // Markdown gives <pre><code class="language-mermaid">; swap each for <pre class="mermaid">.
+    const blocks = [...document.querySelectorAll<HTMLElement>('pre > code.language-mermaid')].map((code) => {
+      const pre = document.createElement('pre');
+      pre.className = 'mermaid';
+      pre.textContent = code.textContent;
+      code.parentElement!.replaceWith(pre);
+      return pre;
+    });
+    if (blocks.length) {
+      blocks.forEach((b) => (b.dataset.src = b.textContent ?? ''));
+      const { default: mermaid } = await import('mermaid');
+      const render = async () => {
+        const dark = getComputedStyle(document.documentElement).colorScheme === 'dark';
+        mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'neutral', fontFamily: 'Inter Variable, system-ui, sans-serif', securityLevel: 'strict', flowchart: { useMaxWidth: false } });
+        for (const b of blocks) {
+          b.removeAttribute('data-processed');
+          b.textContent = b.dataset.src ?? '';
+        }
+        await mermaid.run({ nodes: blocks });
+        blocks.forEach((b) => (b.dataset.done = ''));
+      };
+      await render();
+      window.addEventListener('themechange', render);
+    }
+  </script>
+</body>
+</html>
+
+<style is:global>
+  .topbar { border-bottom: 1px solid var(--line); }
+  .topbar-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding-top: 16px; padding-bottom: 16px; }
+  .brand { font-family: var(--display); font-weight: 800; font-size: 20px; letter-spacing: -0.02em; color: var(--ink); }
+  .topbar nav { display: flex; flex-wrap: wrap; align-items: center; gap: 22px; font-weight: 500; font-size: 15px; }
+  .topbar nav a { color: var(--ink); }
+  .topbar nav a[aria-current='page'] { color: var(--accent); }
+  .theme-toggle { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border: 1px solid var(--line); border-radius: 50%; background: transparent; color: var(--ink); cursor: pointer; }
+  .theme-toggle:hover { border-color: var(--ink); }
+</style>

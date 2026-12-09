@@ -1,0 +1,160 @@
+---
+title: "Slope-wind: a wind map for kite skiing"
+summary: "An hour-by-hour map of how hard the wind blows up, down or across every 30 m slope in the Canadian Rockies, built from five weather models and corrected only where the corrections beat the raw model against real stations."
+date: 2026-12-06
+order: 1
+tags: ["TypeScript", "React", "Python", "WebGL", "GIS", "Docker"]
+links: [{ label: "Live map", href: "https://wind.skeenahub.ca" }, { label: "Source", href: "https://github.com/brycetshaw/slope-wind" }, { label: "How it works", href: "https://wind.skeenahub.ca/how" }]
+cover: "./slope-wind/map.png"
+---
+
+## The problem
+
+Kite skiing needs a specific kind of wind in a specific place. You want something like 15 to 35 km/h, blowing up a gentle slope or across a frozen lake, and you want to know that before you drive two hours into Kananaskis. A regional forecast that says "20 km/h from the southwest" doesn't answer the question, for two reasons.
+
+First, direction relative to the slope matters as much as speed. The same southwest wind is perfect on a northeast-facing slope and useless on the one next to it.
+
+Second, the weather models can't see the terrain I care about. The best Canadian model runs on a 2.5 km grid; the global ones are 15 to 28 km. At that resolution a valley like the Bow gap at Lac des Arcs is a smudge, and a ridgetop is averaged with the valley floor beside it. On a windy day the models can be off by a factor of two or more in either direction, depending on the spot.
+
+![Kite skiing below a rocky peak in the Rockies: the view down the lines from the bar.](./slope-wind/kite.jpg)
+
+So I built slope-wind: a map that takes every model's wind, projects it onto 30 m terrain, colours each slope by how hard the wind blows up it (red) or down it (blue), and lights flat ground by total wind. Clicking a spot gives every model's forecast there, with the corrections that apply.
+
+![The slope-wind map around Canmore and Kananaskis: slopes the wind blows up are red, flat ground in the kite range is gold, and pins and weather stations show the forecast and observed wind.](./slope-wind/map.png)
+
+## Data sources
+
+Models, all public:
+
+- **HRDPS** (Environment and Climate Change Canada, 2.5 km, hourly to 48 h)
+- **RDPS** (ECCC, 10 km, to 84 h)
+- **GDPS** (ECCC, 15 km, to 7 days)
+- **ECMWF IFS** open data (0.25°, to 10 days, CC BY 4.0)
+- **RRFS** (NOAA's new 3 km model, which happens to reach this far north)
+
+Ground truth comes from about 75 weather stations: Avalanche Canada's network (Parks Canada, BC Ministry of Transportation, Kananaskis Country), ECCC's own automatic stations, the Parks Canada and BC Wildfire partner networks on ECCC's GeoMet API, and two paragliding stations. Terrain is NRCan's 30 m MRDEM elevation model.
+
+The guiding rule came from a friend who knows weather far better than I do: the models have very different resolutions, so they fail in different directions, and averaging them can be meaningless. The app never shows an average. It shows every model side by side, the range between them, and whether they agree.
+
+## Architecture
+
+The server stays simple and cheap: it stores small model grids, and the browser's GPU combines them with the terrain at full resolution.
+
+```mermaid
+flowchart LR
+  subgraph Sources["Public data"]
+    M["Weather models: HRDPS, RDPS, GDPS, ECMWF IFS, RRFS (GRIB2)"]
+    S["Stations: Avalanche Canada, ECCC, partner networks"]
+    D["NRCan MRDEM 30 m DEM"]
+  end
+  subgraph Ingest["Ingest (Python, GDAL, ecCodes)"]
+    G["Download by byte range, rotate grid-relative winds, warp to one 2 km grid"]
+    T["Terrain pyramid: slope, aspect, hillshade tiles"]
+    V["Verification archive (SQLite): every forecast at every station, plus observations"]
+    C["Calibration and gate: whole-week cross-validation"]
+    W["WindNinja tables per pin and station"]
+  end
+  subgraph Files["Static files"]
+    F["Tiled int16 wind grids, point series, calib.json, manifest"]
+  end
+  subgraph Browser["Browser (React, TypeScript, MapLibre, WebGL)"]
+    L["Custom WebGL layer: wind x terrain per pixel, on 3D relief"]
+    P["Point view: every model, correction chain, charts"]
+  end
+  M --> G --> F
+  D --> T --> F
+  S --> V
+  G --> V --> C --> F
+  W --> F
+  F --> L
+  F --> P
+```
+
+**Ingest.** A Python service built on the GDAL image polls the model servers. ECCC publishes one field per file; NOAA and ECMWF publish index files, so I fetch only the byte ranges for the fields I need. ECMWF packs its GRIB2 with a compression this GDAL build can't read, so the ingest repacks it with ecCodes first. Everything is warped onto one 2 km Web Mercator grid and written as compact int16 binaries, gzipped. Each valid hour keeps the newest run that covers it, so the past builds itself from each run's first hours.
+
+One early trap worth mentioning: HRDPS and RRFS store winds relative to their own rotated grid, not true north. The ingest reads the component flag in the GRIB2 grid definition and rotates each cell by the bearing of the source grid's axis. A built-in check compares the rotated wind with HRDPS's own direction field (median error 0.12°). Here the rotation is under 1° for HRDPS but up to about 4° for RRFS, and skipping it is the kind of bug that would quietly skew every slope.
+
+**Web.** Vite, React, TypeScript and TanStack Query, with MapLibre GL JS for the base map. The wind layer is a custom WebGL layer: the shader samples the wind texture and the 30 m terrain texture (downslope vector, slope, elevation) and computes the up-slope and cross-slope components per pixel, then applies the kite filter (wind speed, slope angle, how far off straight upslope). Terrain comes as a tile pyramid, so the browser loads only what's in view.
+
+**3D terrain.** Tilting the map turns on MapLibre's terrain. Getting my custom layer to follow the relief meant drawing MapLibre's own terrain mesh per tile, displaced by the same elevation texture and matrices, so the wind colours sit on the surface instead of floating as a flat sheet.
+
+![The map tilted into 3D over the Spray Lakes and Kananaskis, on satellite imagery, with the wind colours draped on the terrain.](./slope-wind/terrain-3d.png)
+
+## Corrections, and the gate they have to pass
+
+Raw model 10 m wind is a decent start in sheltered valleys and far too low on exposed ridges. I've tried several corrections. Each one is a single entry in one pipeline module in the front end, which describes what it does to a shared state (surface wind, wind aloft, the share of each, a scale and a gust factor), what it conflicts with, and the text in its info popover. The point view, the charts, the pins and the map cursor all run that same chain. Map-wide corrections also carry a few lines of GLSL, and the shader's correction code is generated from those, so the CPU and GPU versions can't drift apart.
+
+The corrections:
+
+- **Height blend.** Mix from the 10 m wind toward the 700 hPa wind (about 3,000 m) with elevation, because ridges stick up into the wind aloft.
+- **WindNinja.** The US Forest Service fire lab's terrain wind solver. For every pin and station a worker clips 12 km of DEM, solves for 16 inflow directions at 100 m, and keeps the speed-up and turn at the spot. The browser applies that table to any model's wind at any hour, so it costs nothing per forecast. Since the review below, the ratio is normalised to the size of each model's grid cell, so a 2.5 km model doesn't get the ridge speed-up twice.
+- **Gap flow.** Valleys like the Bow gap blow far harder than any model's 10 m wind. The models don't resolve the valley, but they do get the pressure field, so the ingest measures the pressure difference along each valley's axis (taken from the DEM) and estimates the wind it drives.
+- **Fitted to stations.** Wind is a scale times a blend of the 10 m and 700 hPa winds, with the share of wind aloft rising smoothly with elevation. It's fitted per model, and per station where a station has enough data, shrunk toward the global fit.
+
+The engineering decision I'm happiest with is the rule that gates all of these: **a correction is used only if it beats what it replaces in cross-validation against the stations, by a margin, or it stays off.** I started by cross-validating on alternate days. A review I did a few days later pointed out that weather regimes last several days, so odd and even days aren't independent and the scores were flattering. The gate now holds out whole weeks and requires a 0.3 km/h improvement before anything switches on.
+
+```mermaid
+flowchart TD
+  A["Model wind at the spot: 10 m and 700 hPa"] --> B["Height blend toward 700 hPa"]
+  A --> N["WindNinja terrain ratio, normalised to the model's cell size"]
+  B --> F["Fitted to stations: global, then per station"]
+  N --> F
+  F --> G["Gap-flow estimate in valleys, basins and passes"]
+  G --> O["Forecast shown, with every step visible"]
+  subgraph Gate["Verification gate, run for every correction"]
+    H["Archive: every forecast at every station, plus observations"] --> X["Hold out whole weeks; fit on the rest"]
+    X --> Y{"Beats what it replaces by at least 0.3 km/h on hidden weeks?"}
+    Y -->|"yes"| ON["Correction on for that model or station"]
+    Y -->|"no"| OFF["Stays off; the point view shows what it would have given"]
+  end
+  ON -.-> F
+  ON -.-> G
+```
+
+I started archiving forecasts at every station early, because verification needs weeks of data. Then I found that Open-Meteo's historical forecast archive has the first hours of every HRDPS, RDPS, GDPS and ECMWF run, which gave me about six weeks of model history immediately. Our own forecasts replace archive hours as they accumulate.
+
+The first fit, on HRDPS at the 20 open (exposed) stations, brought the mean absolute error from 10.0 to 6.3 km/h, and on windy hours from 14.8 to 8.2. I treat those numbers with some caution: they came from the alternate-day validation that I later replaced. With week-block validation the global errors barely moved, but the gate got stricter in a way that was informative. Per-station fits in use for HRDPS fell from 57 to 45, and WindNinja at stations went from passing at about 40 to passing at 2. Its speed-up is real at ridgetops, but most of what it adds the station fit already captures.
+
+![The point view for the Nakiska Ridgetop station: observed 51 km/h against five models ranging from 13 to 44 km/h, the shared correction switches, and HRDPS's every-correction chart against the station's record.](./slope-wind/point-view.png)
+
+The screenshot above shows why the app never gives one number. At that hour the station measured 51 km/h gusting 97, and the five models said 13 to 44.
+
+## What didn't work
+
+Most experiments failed the gate. Each result is recorded in the repo and the course.
+
+- **WindNinja has no gap flow.** Its mass-consistent solver starts from one uniform wind, so there's no pressure difference to drive flow along a valley. A spike over a 30 km domain gave no along-valley speed-up at the sites that need it most. It's also symmetric under reversing the wind, so it has no lee-side flow separation. That's why gap flow became its own correction.
+- **Gap flow mostly doesn't pass.** On one windy week the pressure-difference fit looked great at two stations. Measured against the station-scaled wind rather than the raw model, with 45 days and 22 channelled stations, the per-model coefficient fell to almost zero. Valley-floor pressure did no better than sea-level pressure. Per station it passes at a few, Banff for every model, so the estimate is shown only where it has earned it.
+- **Exposure and shelter terms.** Topographic position explains a lot of the spread between stations (stations well above their surroundings see several times the model's 10 m wind). But fitting it on all stations made the open, kiteable stations worse, so it's not on the map.
+- **Snow-depth correction.** Avalanche station masts get shorter as snow piles up, which should lower their readings. The signal is there, but correcting for it left hidden-week error unchanged, so it's off. I'll rerun it in late winter.
+- **Boundary layer height and CAPE.** The textbook signals show up clearly when you sort hours by stability. Adding a stability term gained nothing on held-out weeks, because the elevation-dependent blend already carries most of it.
+
+Some limits remain: katabatic and drainage winds, cold air running downhill off snow and glaciers, aren't resolved by any model here. The course says so instead of guessing.
+
+## Deployment
+
+The repo builds four images in GitHub Actions and pushes them to GHCR: ingest, web (nginx serving the built app and the data), a small pins service, and the WindNinja worker, which I build from source because there's no official image. The ingest image runs its own self-tests during the build, so broken wind or terrain maths fails CI, and the web build runs typecheck and Vitest.
+
+Pushing to main builds latest; a version tag builds a release. My homelab is GitOps with Komodo: a separate repo pins the slope-wind version in its stack definition, Renovate opens the bump, and merging it deploys to my Unraid server. Public traffic goes through a Cloudflare tunnel, so nothing on my network is exposed directly.
+
+I also wrote a how-it-works course at /how: 22 short sections from how a weather model makes wind to every way the map can be wrong. Writing it was the best test of whether I understood what I'd built.
+
+## Scaling to western Canada
+
+The first area was about 80,000 km², Revelstoke to Jasper to Kananaskis. Expanding to all of BC and Alberta is about 20 times the area, and the work was engineering rather than hardware:
+
+- **Downloads stay almost flat**, since the ingest already pulls whole-domain fields and crops them.
+- **The browser can't download the whole grid every hour.** I tiled the hourly wind and snow grids into 64-cell tiles plus a coarse overview, so the browser fetches only tiles in view. The full BC and Alberta grid would be about 3.5 MB per model-hour; a zoomed-in view loads a few hundred KB.
+- **Terrain** is a five-level pyramid at that size, and tiles with no data (sea, US, Alaska) aren't written at all.
+
+A dry run on the home server, under the live container's limits of 2 CPUs and 2 GB, took 2 h 38 min for a cold pass with 404 stations, 16 minutes to build the terrain, and 46 GB on disk for three days of history. I also wrote up rough AWS costs, which came out to about $70 to 120 a month before user traffic. Serving through Cloudflare keeps egress free, which is the cost that would actually grow.
+
+## What I'd take from it
+
+- Pipelines over messy scientific formats need checks built in: self-tests in the image build, a rotation check against the source's own field, tiles that must reassemble exactly.
+- Logic shared by CPU and GPU code should have one source, generated rather than synced by hand.
+- Measure before shipping a feature, and be willing to leave your own work switched off.
+
+## Thanks
+
+Thanks to [Andrew Leopold](https://github.com/AndrewLoeppky).

@@ -1,0 +1,272 @@
+---
+title: "GitOps for a single Docker host with Komodo"
+summary: "Flux-style GitOps for one Unraid box: compose files and Komodo resources live in Git, a push reaches the server through GitHub Actions and Tailscale, and a 5-minute reconcile loop covers everything else."
+date: 2026-12-04
+order: 2
+series: "Homelab"
+tags: ["GitOps", "Komodo", "GitHub Actions", "Tailscale", "Docker Compose", "Renovate"]
+---
+
+My home server is a single Unraid box called `cube`. For years its containers were a mix of Unraid templates and compose folders I edited over SSH, and I could never say with confidence what was actually running. I wanted the Kubernetes GitOps workflow I use at work, where Git is the source of truth and a controller makes the server match it, without running Kubernetes on one machine. [Komodo](https://komo.do) v2 turned out to be a good fit: it understands plain Docker Compose and has a declarative "Resource Sync" that works a lot like a Flux Kustomization.
+
+This is the first of two homelab write-ups. The second one, [Public services through a Cloudflare Tunnel, managed with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu), covers how some of these apps reach the internet.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  dev["git push to main"] --> gh["GitHub repo"]
+  gh --> act["GitHub Actions"]
+  act -->|"joins tailnet as tag:ci"| ts["Tailscale"]
+  ts -->|"POST /execute only cube:9120"| core["Komodo Core"]
+  core -->|"RunSync"| gh
+  core -->|"deploy changed stacks"| peri["Komodo Periphery"]
+  peri --> docker["Docker on cube"]
+  app["app repos"] -->|"versioned images"| ghcr["GHCR"]
+  ghcr --> peri
+  reno["Renovate"] -->|"tag bump PRs"| gh
+```
+
+If you know Flux, the mapping is close to one-to-one:
+
+| Flux | This setup |
+|---|---|
+| `flux-system` Kustomization | A Resource Sync called `homelab` that reads `komodo/*.toml` and manages itself |
+| Kustomization `interval` | A `reconcile` procedure, run on every push and every 5 minutes |
+| HelmRelease or manifests | `stacks/<app>/compose.yaml` plus a `[[stack]]` entry |
+| image automation | Renovate bumping image tags |
+| SOPS secrets | Komodo secret Variables, referenced as `[[NAME]]` |
+
+Nothing on the server is exposed to the internet for this to work. GitHub reaches Komodo over Tailscale, and if that path is down, the scheduled reconcile picks up the change a few minutes later anyway.
+
+## How to do this on your setup
+
+### 1. Lay out the repo
+
+```text
+bootstrap/komodo/   Komodo itself (mongo + core + periphery). Applied once by hand.
+komodo/             Declarative Komodo resources. The sync reads this folder.
+  sync.toml         The Resource Sync, which also manages itself
+  stacks.toml       One [[stack]] per app
+  procedures.toml   The reconcile procedure
+stacks/<app>/       One compose project per app
+```
+
+The bootstrap folder is the only thing you run by hand. Unraid doesn't ship the compose plugin, so I use the `docker:cli` image to get it:
+
+```bash
+cd bootstrap/komodo
+cp compose.env.example compose.env && chmod 600 compose.env   # fill in secrets
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$PWD":"$PWD" -w "$PWD" docker:cli \
+  docker compose --env-file compose.env up -d
+```
+
+After that, in the Komodo UI: add a Git provider (a fine-grained GitHub token with read access to this one repo), a registry provider for GHCR (a token with only `read:packages`), and your secret Variables.
+
+### 2. Describe each app as a stack
+
+Each app gets a normal compose file in `stacks/<app>/` and an entry in `komodo/stacks.toml`. Here is roughly what my inventory app looks like:
+
+```toml
+[[stack]]
+name = "home-inventory"
+deploy = true
+tags = ["app"]
+[stack.config]
+server = "unraid"
+git_provider = "github.com"
+git_account = "your-user"
+repo = "your-user/homelab"
+branch = "main"
+run_directory = "stacks/home-inventory"
+file_paths = ["compose.yaml"]
+# Must match the existing compose project so live containers and
+# named volumes are adopted rather than recreated empty.
+project_name = "home-inventory"
+registry_provider = "ghcr.io"
+registry_account = "your-user"
+environment = """
+POSTGRES_PASSWORD=[[HOME_INVENTORY_POSTGRES_PASSWORD]]
+JWT_SECRET=[[HOME_INVENTORY_JWT_SECRET]]
+"""
+```
+
+The `environment` block is where secrets come in. `[[NAME]]` refers to a Komodo Variable marked secret. Komodo fills it in when it writes the stack's `.env` on the server, so the compose file only ever sees `${POSTGRES_PASSWORD}`. Git holds the variable names, never the values.
+
+For config files that compose doesn't track itself, such as the tunnel's ingress file, Komodo can restart the stack when they change:
+
+```toml
+config_files = [{ path = "config.yml", requires = "Restart" }]
+```
+
+`project_name` matters most when you migrate. If you set it to the name of the compose project that's already running, Komodo takes over the existing containers and keeps the named volumes. I backed up each app's data (a `pg_dumpall` for Postgres) before every cutover anyway.
+
+### 3. Make the sync manage itself
+
+```toml
+[[resource_sync]]
+name = "homelab"
+[resource_sync.config]
+git_provider = "github.com"
+git_account = "your-user"
+repo = "your-user/homelab"
+branch = "main"
+resource_path = ["komodo"]
+include_resources = true
+include_variables = false   # secret values never live in Git
+delete = false              # leave unmanaged resources alone while migrating
+pending_alert = true
+```
+
+Create it once by hand in the UI, press **Refresh**, read the pending diff, and **Execute**. From then on, changes to `sync.toml` are applied by the sync itself. I left `delete = false` while some apps were still Unraid templates, so the sync can't remove things it doesn't know about.
+
+### 4. Add a reconcile procedure
+
+A sync only updates Komodo's own resources. It doesn't redeploy containers. The procedure does both:
+
+```toml
+[[procedure]]
+name = "reconcile"
+[procedure.config]
+schedule_format = "English"
+schedule = "Every 5 minutes"
+schedule_enabled = true
+failure_alert = true
+
+[[procedure.config.stage]]
+name = "Sync"
+executions = [
+  { execution.type = "RunSync", execution.params.sync = "homelab", enabled = true },
+]
+
+[[procedure.config.stage]]
+name = "Deploy changed stacks"
+executions = [
+  { execution.type = "BatchDeployStackIfChanged", execution.params.pattern = "*", enabled = true },
+]
+```
+
+`BatchDeployStackIfChanged` only touches stacks whose files or images changed, so running it every 5 minutes is cheap. Keep `schedule_enabled = false` until a manual run produces the diff you expect.
+
+One thing to know: if a push changes the `reconcile` procedure itself, running it fails with "procedure sync loop exited after max iterations". Run `RunSync` directly once and it works again.
+
+### 5. Trigger it from GitHub Actions over Tailscale
+
+Five minutes is fine as a fallback, but I wanted a push to show up in seconds without opening a port. The workflow joins my tailnet as an ephemeral node tagged `tag:ci` and calls the Komodo API.
+
+Komodo side: create a service user (`github-ci`) whose only permission is Execute on the `reconcile` procedure. Tailscale side: create an OAuth client that can mint `tag:ci` auth keys, and allow that tag to reach exactly one host and port:
+
+```json
+{
+  "tagOwners": { "tag:ci": ["autogroup:admin"] },
+  "hosts": { "cube": "<CUBE_TAILNET_IP>" },
+  "acls": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["*:*"] },
+    { "action": "accept", "src": ["tag:ci"], "dst": ["cube:9120"] }
+  ]
+}
+```
+
+Then the workflow:
+
+```yaml
+name: Reconcile Komodo
+on:
+  push:
+    branches: [main]
+    paths: ["komodo/**", "stacks/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: komodo-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KOMODO: http://cube:9120
+      KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+      KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
+    steps:
+      - uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Run reconcile and wait
+        run: |
+          set -euo pipefail
+          k() { curl -fsS -X POST "$KOMODO/$1/$2" -H 'content-type: application/json' \
+                  -H "x-api-key: $KOMODO_API_KEY" -H "x-api-secret: $KOMODO_API_SECRET" -d "$3"; }
+          id=$(k execute RunProcedure '{"procedure":"reconcile"}' | jq -r '._id["$oid"] // .id')
+          for _ in $(seq 1 160); do
+            u=$(k read GetUpdate "{\"id\":\"$id\"}")
+            if [ "$(jq -r .status <<<"$u")" = "Complete" ]; then
+              jq -r '.logs[] | "[\(.stage)]\n\(.stdout)\(.stderr)"' <<<"$u" | sed -E 's/<[^>]+>//g'
+              [ "$(jq -r .success <<<"$u")" = "true" ] || exit 1
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+```
+
+The polling loop matters. Without it the job goes green as soon as Komodo accepts the request, even if the deploy fails. With it, the Komodo logs end up in the Actions run and a failed deploy turns the commit red.
+
+### 6. Build images in the app repos, pin tags here
+
+The homelab repo never builds anything. Each app repo has its own workflow that pushes versioned images to GHCR, for example `home-inventory-api:1.0.<run_number>` plus a `sha-<short>` tag. The compose file in the homelab repo pins an exact version:
+
+```yaml
+services:
+  app:
+    image: ghcr.io/your-user/home-inventory-api:1.0.2
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgres://inventory:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/inventory
+      - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET}
+```
+
+The `:?` syntax makes compose fail loudly if Komodo didn't supply the secret, instead of starting with an empty password.
+
+Upgrading means changing one line in Git, and rolling back means reverting it. That paid off early. One of my frontend images had the wrong API URL baked in at build time. The fix was a new tag and a one-line bump, and the commit history shows exactly when it went out.
+
+### 7. Let Renovate open the bumps
+
+```json
+{
+  "extends": ["config:recommended", ":dependencyDashboard"],
+  "packageRules": [
+    {
+      "description": "Own app images: auto-merge, Komodo deploys on merge",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ghcr.io/your-user/**"],
+      "automerge": true,
+      "automergeType": "branch"
+    },
+    {
+      "description": "Third-party major versions need approval",
+      "matchDatasources": ["docker"],
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "dependencyDashboardApproval": true
+    }
+  ]
+}
+```
+
+The rules auto-merge bumps to my own images, because those have already passed CI in their own repo. Third-party major upgrades wait on the dependency dashboard until I approve them. Komodo itself stays on its `:2` tag and is excluded from Renovate, since I'd rather upgrade the controller by hand.
+
+## What I'd do differently, and what's next
+
+- **No `:latest` anywhere.** Two stacks still use floating tags. The docs site is rebuilt on each push and force-redeployed by a second trigger in the workflow, and the tunnel image is tagged `latest`. Both work, but they're the two places where Git doesn't say exactly what's running. The fix is to pin the `sha-` tag or a digest and let Renovate bump it like everything else.
+- **Turn on `delete = true`** once every app has moved off Unraid templates, so removing a stack from Git actually removes it.
+- **Get Renovate running before writing rules for it.** The config is in the repo, but so far my bumps have been one-line PRs I open myself after cutting an app release. That works and still goes through review, but it's the part of the loop that isn't automated yet.
+- **Backups belong in Git too.** Right now "back up before a risky change" is a rule I follow by hand. A scheduled Komodo procedure that dumps databases would be the next step.
+- **Migrate the rest one at a time**, stateful services last and only after a tested dump and restore.
+
+The broader lesson: you don't need Kubernetes to get most of what GitOps gives you. A declarative controller, one repo, and a reconcile loop are enough on a single host.

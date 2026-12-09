@@ -1,0 +1,153 @@
+---
+import { getCollection } from 'astro:content';
+import { Image } from 'astro:assets';
+import Base from '../layouts/Base.astro';
+import Icon from '../components/Icon.astro';
+import ThemeToggle from '../components/ThemeToggle';
+import { photos } from '../lib/photos';
+import { links } from '../data/site';
+
+const projects = (await getCollection('projects', (p) => !p.data.draft)).sort((a, b) => a.data.order - b.data.order);
+const standalone = projects.filter((p) => !p.data.series);
+const series = Object.entries(
+  Object.groupBy(projects.filter((p) => p.data.series), (p) => p.data.series ?? ''),
+);
+const strip = photos.slice(0, 6);
+---
+<Base nav={false}>
+  <div class="wrap home">
+    <aside class="side">
+      <div class="side-top">
+        <h1>Bryce Shaw</h1>
+        <ThemeToggle client:load />
+      </div>
+      <p class="role">Software engineer: platform, DevOps and full stack<br />Canmore, Alberta · remote or hybrid (Calgary)</p>
+      <p>I build systems that are declared in Git, tested before they ship and boring to run, and a weather map that tells me where to kite ski.</p>
+      <nav aria-label="Sections" class="side-nav">
+        <a href="#about">About</a>
+        <a href="#projects">Projects</a>
+        <a href="/photos/">Photography</a>
+        <a href="/resume/">Resume</a>
+      </nav>
+      <div class="side-links">
+        <a href={links.github.href}><Icon name="github" />{links.github.label}</a>
+        <a href={links.linkedin.href}><Icon name="linkedin" />{links.linkedin.label}</a>
+        <a href={links.instagram.href}><Icon name="instagram" />@brycetshaw</a>
+        <a href="/resume/"><Icon name="file" />Resume</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <section id="about">
+        <p class="eyebrow">About</p>
+        <div class="about">
+          <p>I'm a software engineer with six years across developer platforms, CI/CD, infrastructure and full stack product work. Most recently I ran build and delivery systems for 300+ developers, moved critical infrastructure onto Kubernetes, and built Go services, Kubernetes operators and tooling for AI agents. Before software I was a mechanical engineer, which is where I picked up a habit of measuring things before trusting them.</p>
+          <p>Outside work I'm in the mountains: whitewater kayaking, backcountry skiing, kite skiing and biking, and these days mostly getting our two kids out into the hills around Canmore. The projects below come from both halves: a homelab I run like production, and a wind forecast I built because the existing ones didn't answer my question.</p>
+        </div>
+      </section>
+
+      <section id="projects">
+        <p class="eyebrow">Projects</p>
+        {standalone.map((p) => (
+          <article class="project">
+            <div class="project-head">
+              <h2><a href={`/projects/${p.id}/`}>{p.data.title}</a></h2>
+              <span class="tags">{p.data.tags.join(' · ')}</span>
+            </div>
+            <p class="lede">{p.data.summary}</p>
+            {p.data.cover && (
+              <a href={`/projects/${p.id}/`} class="cover" tabindex="-1" aria-hidden="true">
+                <Image src={p.data.cover} alt="" widths={[640, 960, 1400]} sizes="(min-width: 1100px) 800px, 100vw" />
+              </a>
+            )}
+            <a href={`/projects/${p.id}/`} class="more">Read the write-up →</a>
+          </article>
+        ))}
+        {series.map(([name, items]) => (
+          <article class="project">
+            <div class="project-head">
+              <h2>{name}</h2>
+              <span class="tags">{[...new Set(items!.flatMap((p) => p.data.tags))].slice(0, 6).join(' · ')}</span>
+            </div>
+            <p class="lede">One server, every service declared in Git. These write-ups are how-tos: enough detail to add the same pieces to your own setup.</p>
+            <ol class="series">
+              {items!.map((p) => (
+                <li>
+                  <a href={`/projects/${p.id}/`}>{p.data.title}</a>
+                  <p>{p.data.summary}</p>
+                </li>
+              ))}
+            </ol>
+          </article>
+        ))}
+      </section>
+
+      <section id="photography">
+        <div class="section-head">
+          <h2>Photography</h2>
+          <a href="/photos/">All photos →</a>
+        </div>
+        <ul class="strip">
+          {strip.map((p) => (
+            <li>
+              <a href="/photos/">
+                <Image src={p.image} alt={p.alt} widths={[300, 600]} sizes="(min-width: 1100px) 260px, 45vw" />
+              </a>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section id="resume">
+        <div class="section-head">
+          <h2>Resume</h2>
+          <a href="/resume/" class="button">View resume</a>
+        </div>
+        <dl class="cv">
+          <dt>2022–2026</dt><dd><strong>Software Engineer &amp; Scrum Master</strong>, Jatom Systems<span>Build and delivery for 300+ developers, GitOps with Flux and Kargo, Kubernetes operators in Go, MCP servers.</span></dd>
+          <dt>2021–2022</dt><dd><strong>Full Stack Developer</strong>, Energy Toolbase<span>React and TypeScript admin features, C#/.NET and Node.js APIs for a multi-tenant SaaS.</span></dd>
+          <dt>2020</dt><dd><strong>Software Intern</strong>, Pason Systems<span>OAuth 2.0 federated login, AWS CDK.</span></dd>
+          <dt>2011–2017</dt><dd><strong>Mechanical &amp; combustion engineer</strong>, Lafarge, ALSTOM Power, Teck Resources</dd>
+          <dt>Education</dt><dd><strong>MEng, Software Engineering</strong> and <strong>BSc, Mechanical Engineering</strong>, University of Calgary</dd>
+        </dl>
+      </section>
+
+      <footer class="foot">portfolio.skeenahub.ca · built with Astro, deployed by the homelab described above</footer>
+    </main>
+  </div>
+</Base>
+
+<style>
+  .home { display: flex; flex-wrap: wrap; gap: 64px; padding-top: 56px; padding-bottom: 56px; }
+  .side { flex: 1 1 260px; display: flex; flex-direction: column; gap: 24px; align-self: flex-start; }
+  @media (min-width: 900px) { .side { position: sticky; top: 40px; } }
+  .side-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .side h1 { margin: 0; font-weight: 800; font-size: 44px; line-height: 1; letter-spacing: -0.03em; }
+  .side p { margin: 0; color: var(--ink); opacity: 0.9; }
+  .side .role { color: var(--muted); font-size: 15px; opacity: 1; }
+  .side-nav { display: flex; flex-direction: column; gap: 8px; font-weight: 500; }
+  .side-links { display: flex; flex-direction: column; gap: 10px; padding-top: 20px; border-top: 1px solid var(--line); font-size: 15px; }
+  .side-links a { display: flex; align-items: center; gap: 10px; }
+  .main { flex: 999 1 600px; min-width: 0; display: flex; flex-direction: column; gap: 88px; }
+  .about p { margin: 0 0 16px; font-size: 18px; max-width: 680px; }
+  .project { display: flex; flex-direction: column; gap: 16px; padding: 28px 0 36px; border-top: 2px solid var(--rule); }
+  .project-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 16px; }
+  .project h2 { margin: 0; font-weight: 600; font-size: clamp(30px, 4vw, 40px); }
+  .project h2 a { color: var(--ink); }
+  .lede { margin: 0; font-size: 18px; max-width: 680px; }
+  .cover img { width: 100%; border-radius: 4px; border: 1px solid var(--line); }
+  .more { font-weight: 500; }
+  .series { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); border: 1px solid var(--line); border-radius: 4px; counter-reset: s; }
+  .series li { padding: 20px; border-right: 1px solid var(--line); counter-increment: s; }
+  .series li:last-child { border-right: 0; }
+  .series li::before { content: counter(s, decimal-leading-zero); display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .series a { font-family: var(--display); font-weight: 600; font-size: 19px; line-height: 1.25; }
+  .series p { margin: 8px 0 0; font-size: 15px; color: var(--muted); }
+  .strip { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+  .strip img { width: 100%; aspect-ratio: 1; object-fit: cover; }
+  .cv { display: grid; grid-template-columns: 120px minmax(0, 1fr); margin: 0; }
+  .cv dt, .cv dd { padding: 16px 0; border-top: 1px solid var(--line); margin: 0; }
+  .cv dt { color: var(--muted); font-size: 15px; }
+  .cv dd span { display: block; color: var(--muted); font-size: 15px; margin-top: 4px; }
+  .foot { font-size: 14px; color: var(--muted); }
+</style>

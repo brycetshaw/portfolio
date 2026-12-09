@@ -1,0 +1,32 @@
+---
+import Base from '../layouts/Base.astro';
+import Gallery from '../components/Gallery';
+import { galleryPhotos } from '../lib/photos';
+import { links } from '../data/site';
+const photos = await galleryPhotos();
+---
+<Base title="Photography" description="A selection of photos from kayaking, skiing, climbing and travel.">
+  <main class="wrap page">
+    <h1>Photography</h1>
+    <p class="intro">Mostly from rivers and mountains: whitewater trips, ski tours, climbing and a few landscapes along the way. More on <a href={links.instagram.href}>Instagram</a>.</p>
+    <Gallery client:visible photos={photos} />
+  </main>
+</Base>
+
+<style is:global>
+  .page { padding-top: 48px; padding-bottom: 80px; }
+  .page > h1 { margin: 0 0 12px; font-size: clamp(36px, 6vw, 56px); font-weight: 700; }
+  .intro { margin: 0 0 32px; color: var(--muted); font-size: 18px; max-width: 640px; }
+  .gallery { list-style: none; margin: 0; padding: 0; columns: 3 300px; column-gap: 12px; }
+  .gallery li { break-inside: avoid; margin-bottom: 12px; }
+  .gallery button { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+  .gallery img { width: 100%; border-radius: 2px; }
+  .lightbox { padding: 0; border: 0; max-width: 100vw; max-height: 100vh; width: 100vw; height: 100vh; background: rgba(8, 9, 10, 0.94); color: #eee; }
+  .lightbox::backdrop { background: rgba(8, 9, 10, 0.94); }
+  .lightbox figure { margin: 0; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; }
+  .lightbox img { max-width: 100%; max-height: calc(100vh - 100px); width: auto; height: auto; object-fit: contain; }
+  .lightbox figcaption { width: 100%; max-width: 1200px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 15px; }
+  .lb-controls { display: flex; gap: 8px; }
+  .lb-controls button { width: 44px; height: 44px; border-radius: 50%; border: 1px solid #555; background: transparent; color: #eee; font-size: 18px; cursor: pointer; }
+  .lb-controls button:hover { border-color: #eee; }
+</style>

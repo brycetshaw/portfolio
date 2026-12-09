@@ -1,0 +1,258 @@
+---
+title: "Public services through a Cloudflare Tunnel, managed with OpenTofu"
+summary: "No open ports at home: one cloudflared container holds an outbound tunnel, ingress rules live in Git, and DNS records and Cloudflare Access policies are OpenTofu applied by GitHub Actions."
+date: 2026-12-03
+order: 3
+series: "Homelab"
+tags: ["Cloudflare", "OpenTofu", "IaC", "Networking", "GitHub Actions", "Zero Trust"]
+---
+
+A few of the apps on my home server need to be reachable from outside the house, such as the [slope-wind map](https://wind.skeenahub.ca) and the media and self-hosted apps my family uses. I didn't want port forwards, a dynamic DNS script, or hostnames I'd clicked together in a dashboard and forgotten about. So every public hostname now goes through one Cloudflare Tunnel, and everything that defines it is in Git: the ingress rules, the DNS records and the Access policies.
+
+This builds on [GitOps for a single Docker host with Komodo](/projects/homelab-gitops-komodo), which is what deploys the `cloudflared` container.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  user["Visitor"] --> cf["Cloudflare edge"]
+  cf --> acc["Access login, private tools only"]
+  acc --> cfd["cloudflared container"]
+  cf -->|"outbound tunnel"| cfd
+  cfd -->|"proxy network"| a["app-web-1"]
+  cfd -->|"proxy network"| b["docs-1"]
+  subgraph git["Git repo"]
+    ing["stacks/cloudflared/config.yml"]
+    tf["cloudflare/*.tf"]
+  end
+  ing -->|"Komodo restarts cloudflared"| cfd
+  tf -->|"GitHub Actions runs tofu apply"| cf
+```
+
+There are two halves, and each has its own deploy path:
+
+| What | Where it lives | Applied by |
+|---|---|---|
+| Which hostname goes to which container | `stacks/cloudflared/config.yml` | Komodo, on push |
+| DNS CNAMEs and Access applications | `cloudflare/*.tf` | GitHub Actions, `tofu apply` |
+| Tunnel credentials | A file on the server | Created once by hand, never in Git |
+
+Adding a public app means one change to each half, pushed in the same commit.
+
+## How to do this on your setup
+
+### 1. Create a locally-managed tunnel
+
+Cloudflare offers two kinds of tunnel. A remotely-managed one keeps its routes in the Zero Trust dashboard. A locally-managed one reads them from a config file. I started with the dashboard version and moved to the local one, because routes in a dashboard can't be reviewed or reverted.
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create homelab
+# writes ~/.cloudflared/<TUNNEL_ID>.json
+```
+
+Copy that JSON file to the server, somewhere outside the repo (mine is under the appdata share), with `chmod 600`. It's the only secret the tunnel needs, and it never goes in Git.
+
+### 2. Create one shared Docker network
+
+```bash
+docker network create proxy
+```
+
+Any container that should be public joins `proxy` as well as its own default network. cloudflared joins only `proxy`. Docker's embedded DNS then lets cloudflared reach apps by container name, so the ingress file never needs an IP address. Databases and internal services stay on the app's default network and can't be reached from the tunnel at all.
+
+An app's compose file only needs this:
+
+```yaml
+services:
+  web:
+    image: ghcr.io/your-user/inventory-web:1.0.2
+    expose:
+      - "80"
+    networks:
+      - default
+      - proxy
+
+networks:
+  proxy:
+    external: true
+    name: proxy
+```
+
+### 3. Run cloudflared as a stack
+
+```yaml
+name: cloudflared
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:<VERSION>   # pin a release; let Renovate bump it
+    restart: unless-stopped
+    command: ["tunnel", "--config", "/etc/cloudflared/config.yml", "run"]
+    volumes:
+      - ./config.yml:/etc/cloudflared/config.yml:ro
+      - /mnt/user/appdata/cloudflared/creds.json:/etc/cloudflared/creds.json:ro
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    external: true
+    name: proxy
+```
+
+In Komodo I mark `config.yml` with `requires = "Restart"`, so a change to the ingress file restarts cloudflared on the next reconcile. Without that, a routing change can be merged and never take effect. That happened to me once, before Komodo managed this stack, and it's a big part of why I moved everything into GitOps.
+
+### 4. Write the ingress rules
+
+```yaml
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/cloudflared/creds.json
+
+ingress:
+  - hostname: wind.skeenahub.ca
+    service: http://slope-wind-web-1:80
+  - hostname: inventory.example.com
+    service: http://home-inventory-web-1:80
+  - hostname: inventory-api.example.com
+    service: http://home-inventory-app-1:3000
+  - hostname: docs.example.com
+    service: http://docs-docs-1:80
+
+  # Required catch-all
+  - service: http_status:404
+```
+
+The targets are Compose's default container names (`<project>-<service>-1`). Rules are matched top to bottom, and the final catch-all is required. `cloudflared tunnel ingress validate` checks the file locally before you push.
+
+A small naming tip: Cloudflare's free Universal SSL certificate covers `example.com` and `*.example.com`, but not `api.inventory.example.com`. That's why my API lives at `inventory-api` rather than one level deeper.
+
+### 5. Manage DNS with OpenTofu
+
+The tunnel config says where traffic goes once it arrives. DNS gets it to the tunnel in the first place: each hostname is a proxied CNAME to `<TUNNEL_ID>.cfargotunnel.com`.
+
+```hcl
+terraform {
+  required_version = ">= 1.6"
+  required_providers {
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 4"
+    }
+  }
+  backend "s3" {}   # see "what I'd change" below
+}
+
+variable "cloudflare_api_token" { sensitive = true }
+variable "account_id" {}
+variable "zone_id" {}
+variable "tunnel_id" {}
+
+provider "cloudflare" {
+  api_token = var.cloudflare_api_token
+}
+
+locals {
+  tunnel_hostnames = toset(["wind", "inventory", "inventory-api", "docs"])
+}
+
+resource "cloudflare_record" "tunnel" {
+  for_each = local.tunnel_hostnames
+
+  zone_id = var.zone_id
+  name    = each.value
+  content = "${var.tunnel_id}.cfargotunnel.com"
+  type    = "CNAME"
+  proxied = true
+}
+```
+
+A `for_each` over a set keeps each hostname to one line. Removing a name from the set deletes the record on the next apply.
+
+### 6. Put private tools behind Cloudflare Access
+
+I split public hostnames into two groups:
+
+- **Public apps** such as the wind map, or apps with their own login and registration turned off. These have no Access policy.
+- **Private tools** such as my homelab docs site and admin UIs. These sit behind Access, so a request never reaches my server unless the visitor has signed in with an allowed email.
+
+```hcl
+variable "allowed_emails" {
+  type      = list(string)
+  sensitive = true
+}
+
+resource "cloudflare_zero_trust_access_application" "docs" {
+  account_id = var.account_id
+  name       = "docs"
+  domain     = "docs.example.com"
+  type       = "self_hosted"
+}
+
+resource "cloudflare_zero_trust_access_policy" "docs" {
+  application_id = cloudflare_zero_trust_access_application.docs.id
+  account_id     = var.account_id
+  name           = "allowed users"
+  precedence     = 1
+  decision       = "allow"
+
+  include {
+    email = var.allowed_emails
+  }
+}
+```
+
+Taking the wall down is a deleted resource pair and a push. Before I make anything public without Access, I ask two questions: does the app have its own authentication, and is open registration off?
+
+### 7. Apply from GitHub Actions
+
+```yaml
+name: Apply Cloudflare config
+on:
+  push:
+    branches: [main]
+    paths: ["cloudflare/**"]
+  pull_request:
+    paths: ["cloudflare/**"]
+
+jobs:
+  tofu:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare
+    env:
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TF_VAR_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+      TF_VAR_tunnel_id: ${{ secrets.CLOUDFLARE_TUNNEL_ID }}
+      TF_VAR_allowed_emails: ${{ secrets.ACCESS_ALLOWED_EMAILS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "~1"
+      - run: tofu init
+      - run: tofu plan -out=plan.tfplan
+      - if: github.event_name == 'push'
+        run: tofu apply plan.tfplan
+```
+
+Scope the API token to the one zone, with DNS edit and Access edit permissions and nothing else. Pull requests get a plan, and merging to `main` applies it.
+
+### 8. Keep LAN traffic local
+
+Out of the box, a phone on home Wi-Fi asking for `inventory.example.com` goes out to Cloudflare and back down the tunnel. I run split-horizon DNS instead. The LAN resolver answers my domain's hostnames with the server's local address, where a reverse proxy serves them directly. Away from home, Tailscale's split DNS sends lookups for the domain to that same resolver, so my laptop behaves as if it were at home. Admin-only names such as the NAS UI and the reverse proxy itself exist only in local DNS and have no public record at all.
+
+All of this depends on one rule for the repo: **no hard-coded LAN IPs in new config.** Use container names on a shared network, or hostnames. I'm partway through moving my LAN to a new subnet, and every file that refers to a container by name is a file I don't have to touch.
+
+## What I'd change next
+
+- **Remote state.** My first version committed the OpenTofu state file back to the repo from CI. It's simple, and it works for one person, but state contains account and resource identifiers in plain text and offers no locking. The snippet above shows what I'm moving to: an S3-compatible backend (Cloudflare R2 works) with IDs passed in as CI secrets.
+- **Plan on pull requests.** My first workflow went straight to `tofu apply` on push. Seeing the plan in review is worth the extra few lines.
+- **Finish the move from IPs to names.** Apps that Komodo deploys use container names. A few older apps still run as Unraid templates, and so do services on other machines, so their ingress rules still point at LAN addresses. Those are the rules the subnet migration will break, and moving them onto the `proxy` network or a DNS name is next.
+- **Pin cloudflared.** It runs on `latest` today. Pinning it means a tunnel upgrade happens through a reviewed commit, not a container restart.
+- **Validate ingress in CI.** A malformed ingress file takes every public hostname down at once. Running `cloudflared tunnel ingress validate` on pull requests is cheap insurance.
+- **Prefer Access groups to email lists.** As more people use the private tools, an Access group or identity-provider group scales better than a list variable.
+
+The pattern that has held up: one place in Git for each layer, one deploy path per layer, and a rule that both halves of a new hostname ship in the same commit.

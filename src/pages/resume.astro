@@ -1,0 +1,39 @@
+---
+import Base from '../layouts/Base.astro';
+import { Content } from '../data/resume.md';
+import { links } from '../data/site';
+---
+<Base title="Resume" description="Resume: software engineer for platform, CI/CD and full stack work.">
+  <main class="wrap resume">
+    <div class="resume-head">
+      <div>
+        <h1>Bryce Shaw</h1>
+        <p class="contact">Canmore, AB · remote or hybrid (Calgary) · <a href={links.github.href}>{links.github.label}</a> · <a href={links.linkedin.href}>LinkedIn</a></p>
+      </div>
+      <button type="button" class="button no-print" id="print">Save as PDF</button>
+    </div>
+    <div class="cv-body"><Content /></div>
+  </main>
+  <script>
+    document.getElementById('print')?.addEventListener('click', () => window.print());
+  </script>
+</Base>
+
+<style>
+  .resume { max-width: 860px; padding-top: 48px; padding-bottom: 80px; }
+  .resume-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid var(--rule); padding-bottom: 16px; }
+  h1 { margin: 0 0 8px; font-size: clamp(36px, 6vw, 52px); font-weight: 800; }
+  .contact { margin: 0; color: var(--muted); font-size: 15px; }
+  .cv-body :global(h2) { font-size: 24px; font-weight: 600; margin: 36px 0 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .cv-body :global(h3) { font-size: 19px; font-weight: 600; margin: 24px 0 2px; letter-spacing: -0.01em; }
+  .cv-body :global(h3 + p) { margin-top: 0; color: var(--muted); font-size: 15px; }
+  .cv-body :global(li) { margin-bottom: 6px; }
+  .cv-body > :global(p:first-child) { font-size: 19px; margin-top: 20px; }
+  @media print {
+    .resume { padding: 0; max-width: none; }
+    h1 { font-size: 26pt; }
+    .cv-body :global(h2) { font-size: 14pt; margin-top: 16px; break-after: avoid; }
+    .cv-body :global(h3) { font-size: 12pt; break-after: avoid; }
+    .cv-body :global(li) { margin-bottom: 2px; }
+  }
+</style>
