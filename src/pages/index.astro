@@ -69,7 +69,7 @@ const strip = photos.slice(0, 6);
               <h2>{name}</h2>
               <span class="tags">{[...new Set(items!.flatMap((p) => p.data.tags))].slice(0, 6).join(' · ')}</span>
             </div>
-            <p class="lede">One server, every service declared in Git. These write-ups are how-tos: enough detail to add the same pieces to your own setup.</p>
+            <p class="lede">My homelab set-up with GitOps and continuous deployment.</p>
             <ol class="series">
               {items!.map((p) => (
                 <li>

@@ -1,0 +1,189 @@
+---
+title: "Home network: Pi-hole, Nginx Proxy Manager and Tailscale"
+summary: "Split-horizon DNS for one domain: Pi-hole answers my hostnames with the server's local address, Nginx Proxy Manager terminates TLS with a wildcard certificate, and Tailscale's subnet router and split DNS make the same names work away from home."
+date: 2026-12-09
+order: 4
+series: "Homelab"
+tags: ["Networking", "DNS", "Pi-hole", "Tailscale", "Nginx Proxy Manager"]
+---
+
+I want one name per app that works everywhere: on home Wi-Fi, on my laptop at a coffee shop, and, for the few apps that are public, on anyone's phone. I also want the admin UIs to have no public presence at all, and I don't want home traffic to leave the house just to come back down a tunnel. Three pieces do that on my Unraid server: Pi-hole for local DNS, Nginx Proxy Manager (NPM) for TLS and routing, and Tailscale for remote access.
+
+This is the third homelab write-up. [GitOps for a single Docker host with Komodo](/projects/homelab-gitops-komodo) covers how the containers are deployed, and [Public services through a Cloudflare Tunnel, managed with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu) covers the public path.
+
+## How it fits together
+
+The same hostname resolves to different places depending on where you ask from. That's split-horizon DNS.
+
+```mermaid
+flowchart LR
+  home["Laptop at home"] -->|"DNS query"| ph["Pi-hole: app.example.com = server LAN address"]
+  home -->|"HTTPS"| npm["Nginx Proxy Manager"]
+  away["Laptop away"] -->|"DNS query, split DNS"| ts["Tailscale subnet router"]
+  ts --> ph
+  away -->|"HTTPS over subnet route"| ts
+  ts --> npm
+  public["Anyone else"] -->|"public DNS and HTTPS"| cf["Cloudflare edge"]
+  cf -->|"tunnel"| cfd["cloudflared"]
+  npm -->|"wildcard TLS, by name or port"| apps["Containers"]
+  cfd -->|"proxy network"| apps
+```
+
+| Where the client is | Who answers DNS | Where HTTPS lands |
+|---|---|---|
+| Home LAN | Pi-hole, handed out by the router's DHCP | NPM on the server |
+| Away, on Tailscale | Pi-hole, via Tailscale split DNS | NPM, through the subnet route |
+| Public internet | Cloudflare | cloudflared, then the container |
+
+Only names that NPM serves get a local record. Everything else falls through to public DNS, so a public-only app keeps working at home through the tunnel. Admin UIs, including Pi-hole's and NPM's own, have a local record and no public record or tunnel route.
+
+## How to do this on your setup
+
+### 1. Give Pi-hole its own address
+
+On Unraid I run Pi-hole from the community template on the `br0` custom network (macvlan), so it gets its own LAN address. That avoids fighting the host and NPM over ports 53 and 80, and it means DNS has a stable address that doesn't depend on Docker port mappings.
+
+Two Unraid details matter here:
+
+- By default the host can't talk to macvlan containers. Turn on **Settings, Docker, Host access to custom networks** so the server and its bridge-network containers (NPM included) can reach Pi-hole.
+- Leave DHCP on the router and set the router to hand out Pi-hole's address as the DNS server. If Pi-hole is down, I fix one container instead of every client's lease.
+
+I keep the server itself on the router's resolver rather than Pi-hole. The box that runs your DNS shouldn't need that DNS to boot.
+
+### 2. Add local DNS records in Pi-hole
+
+Pi-hole v6 keeps this in `pihole.toml` (or **Settings, Local DNS Records** in the UI). Point one name at the server and make the rest CNAMEs, so a subnet change is a single edit:
+
+```toml
+[dns]
+  upstreams = ["<upstream-resolver-1>", "<upstream-resolver-2>"]
+  # One A record for the reverse proxy host
+  hosts = [
+    "<server-ip> proxy.example.com"
+  ]
+  # Everything NPM serves points at it
+  cnameRecords = [
+    "media.example.com,proxy.example.com",
+    "docs.example.com,proxy.example.com",
+    "pihole.example.com,proxy.example.com"
+  ]
+  listeningMode = "LOCAL"
+```
+
+Pi-hole only answers a CNAME if it knows the target locally, which is why the A record has to be there too.
+
+Resist the wildcard. A dnsmasq line like `address=/example.com/<server-ip>` is one line instead of ten, but it also captures the public-only names that NPM doesn't serve, and those break at home. A short explicit list fails in a way you can see.
+
+`listeningMode = "LOCAL"` means Pi-hole only answers clients on its own subnet. That still works for Tailscale clients, because the subnet router (step 5) NATs their traffic to the server's LAN address.
+
+Check it from a LAN client:
+
+```bash
+dig +short media.example.com @<pihole-ip>     # the server's LAN address
+dig +short media.example.com @<public-resolver> # nothing, or Cloudflare if public
+```
+
+### 3. Get one wildcard certificate with a DNS challenge
+
+LAN-only names can't pass an HTTP challenge, since Let's Encrypt can't reach them. A DNS-01 challenge proves you control the domain instead, and a wildcard covers every subdomain with one certificate. In NPM: **SSL Certificates, Add, Let's Encrypt**, domain `*.example.com`, enable **Use a DNS Challenge**, provider Cloudflare, and paste a token in this form:
+
+```ini
+# Cloudflare API token scoped to Zone:DNS:Edit on this one zone
+dns_cloudflare_api_token = <token>
+```
+
+NPM keeps that file in its data volume, so treat the volume as a secret. Every proxy host then uses the same certificate, and adding a new host doesn't involve a new issuance. A wildcard doesn't list your hostnames in certificate transparency logs either, which suits names that are meant to stay private.
+
+### 4. Run NPM next to your apps
+
+I run NPM as an Unraid template too. The compose equivalent:
+
+```yaml
+services:
+  npm:
+    image: jlesage/nginx-proxy-manager
+    restart: unless-stopped
+    ports:
+      - "80:8080"     # HTTP, redirects to HTTPS
+      - "443:4443"    # HTTPS
+      - "81:8181"     # admin UI, LAN only
+    volumes:
+      - /path/to/npm:/config
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    external: true
+    name: proxy
+```
+
+`proxy` is the same shared Docker network that cloudflared uses (`docker network create proxy` once). For apps on it, the forward target is the container name, for example `docs-web-1` port `80`, and Docker's DNS does the rest. Apps on host networking or the default bridge, which covers most Unraid templates, need the server's address and published port instead. Keep that list short: those are the entries that break when the LAN changes.
+
+The proxy host settings I use:
+
+- **Force SSL**, plus HTTP/2.
+- **Block common exploits.**
+- **Websockets support** for anything with a live UI, such as Home Assistant, media players and the NAS dashboard. A UI that loads but never updates is usually this setting.
+
+Every proxy host uses the one wildcard certificate. The NPM admin UI is itself a proxy host, and it's LAN-only like Pi-hole's.
+
+### 5. Make the server a Tailscale subnet router
+
+I use the Tailscale plugin for Unraid, which runs `tailscaled` on the host rather than in a container. That means it keeps working when Docker is stopped, which is when I most want to get in.
+
+```bash
+tailscale set --advertise-routes=10.20.30.0/24 --accept-dns=false   # your LAN subnet
+```
+
+Then approve the route in the admin console under the machine's **Edit route settings**. Mac, Windows, iOS and Android clients accept subnet routes by default. Linux clients need `tailscale set --accept-routes`.
+
+`--accept-dns=false` keeps the server on its normal resolvers, for the same reason as in step 1. I don't use the server as an exit node. I only need my own services, not to send all my traffic home.
+
+### 6. Send the domain to Pi-hole with split DNS
+
+In the Tailscale admin console, under **DNS**:
+
+```text
+MagicDNS:     on
+Nameservers:  Add nameserver -> Custom -> <pihole-ip>
+              Restrict to domain: example.com
+```
+
+Now a laptop on the tailnet asks Pi-hole only about `example.com` and uses its normal resolver for everything else. Pi-hole returns the server's LAN address, the subnet route carries the request to NPM, and the browser sees the same valid wildcard certificate as at home. MagicDNS covers bare machine names, so SSH to the server works by name too.
+
+From a laptop off the home network:
+
+```bash
+tailscale status                  # subnet router online, route approved
+dig +short media.example.com      # the server's LAN address, via Pi-hole
+curl -sI https://media.example.com | head -1
+```
+
+### 7. Write the tailnet policy
+
+The default policy lets every device reach everything. Members of my tailnet still reach everything, but tagged machines get exactly what they need. The CI runner from the GitOps post can reach one port on one host and nothing else, including the LAN behind the subnet router. A policy along these lines:
+
+```json
+{
+  "tagOwners": { "tag:ci": ["autogroup:admin"] },
+  "hosts": {
+    "server":   "<server-tailnet-ip>",
+    "home-lan": "10.20.30.0/24"
+  },
+  "acls": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["server:*", "home-lan:*"] },
+    { "action": "accept", "src": ["tag:ci"],           "dst": ["server:9120"] }
+  ]
+}
+```
+
+Subnet routes are subject to the same ACLs as tailnet addresses, so `home-lan` is what decides who can use the route, not the advertise flag on the server.
+
+### 8. Keep addresses out of config
+
+Most of this setup is names: container names on the `proxy` network, CNAMEs in Pi-hole, a split DNS domain, a hosts alias in the tailnet policy. Addresses live in only a handful of places: Pi-hole's one A record, the advertised route, the split DNS nameserver, and NPM targets for apps that aren't on the shared network. My repo has a rule against hard-coding LAN addresses in new config, so moving the LAN to a new subnet means editing exactly that list and nothing else.
+
+## The short version
+
+None of these tools is unusual on its own. What makes it work is that the hostname is the stable interface: DNS decides the path based on where the client is, TLS is the same everywhere, and access is enforced by Cloudflare at the edge for the public path and by Tailscale's policy for the private one. When I add an app, I decide which audiences should see it, then add a local record, a public record, or both.

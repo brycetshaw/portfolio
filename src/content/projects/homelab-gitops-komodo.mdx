@@ -7,9 +7,9 @@ series: "Homelab"
 tags: ["GitOps", "Komodo", "GitHub Actions", "Tailscale", "Docker Compose", "Renovate"]
 ---
 
-My home server is a single Unraid box called `cube`. For years its containers were a mix of Unraid templates and compose folders I edited over SSH, and I could never say with confidence what was actually running. I wanted the Kubernetes GitOps workflow I use at work, where Git is the source of truth and a controller makes the server match it, without running Kubernetes on one machine. [Komodo](https://komo.do) v2 turned out to be a good fit: it understands plain Docker Compose and has a declarative "Resource Sync" that works a lot like a Flux Kustomization.
+My home server is a single Unraid box. For years I was managing its containers through the Unraid container UI. I wanted the Kubernetes GitOps workflow I use at work, where Git is the source of truth and a controller makes the server match it, without running Kubernetes on one machine. [Komodo](https://komo.do) v2 turned out to be a good fit: it understands plain Docker Compose and has a declarative "Resource Sync" that works a lot like a Flux Kustomization.
 
-This is the first of two homelab write-ups. The second one, [Public services through a Cloudflare Tunnel, managed with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu), covers how some of these apps reach the internet.
+This is the first of three homelab write-ups. [Public services through a Cloudflare Tunnel, managed with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu) covers how some of these apps reach the internet, and [the networking write-up](/projects/homelab-networking) covers DNS, the reverse proxy and Tailscale.
 
 ## How it fits together
 
@@ -18,10 +18,10 @@ flowchart LR
   dev["git push to main"] --> gh["GitHub repo"]
   gh --> act["GitHub Actions"]
   act -->|"joins tailnet as tag:ci"| ts["Tailscale"]
-  ts -->|"POST /execute only cube:9120"| core["Komodo Core"]
+  ts -->|"POST /execute only, one port"| core["Komodo Core"]
   core -->|"RunSync"| gh
   core -->|"deploy changed stacks"| peri["Komodo Periphery"]
-  peri --> docker["Docker on cube"]
+  peri --> docker["Docker on the server"]
   app["app repos"] -->|"versioned images"| ghcr["GHCR"]
   ghcr --> peri
   reno["Renovate"] -->|"tag bump PRs"| gh
@@ -66,11 +66,11 @@ After that, in the Komodo UI: add a Git provider (a fine-grained GitHub token wi
 
 ### 2. Describe each app as a stack
 
-Each app gets a normal compose file in `stacks/<app>/` and an entry in `komodo/stacks.toml`. Here is roughly what my inventory app looks like:
+Each app gets a normal compose file in `stacks/<app>/` and an entry in `komodo/stacks.toml`. Here is roughly what a typical app with a database looks like:
 
 ```toml
 [[stack]]
-name = "home-inventory"
+name = "myapp"
 deploy = true
 tags = ["app"]
 [stack.config]
@@ -79,16 +79,16 @@ git_provider = "github.com"
 git_account = "your-user"
 repo = "your-user/homelab"
 branch = "main"
-run_directory = "stacks/home-inventory"
+run_directory = "stacks/myapp"
 file_paths = ["compose.yaml"]
 # Must match the existing compose project so live containers and
 # named volumes are adopted rather than recreated empty.
-project_name = "home-inventory"
+project_name = "myapp"
 registry_provider = "ghcr.io"
 registry_account = "your-user"
 environment = """
-POSTGRES_PASSWORD=[[HOME_INVENTORY_POSTGRES_PASSWORD]]
-JWT_SECRET=[[HOME_INVENTORY_JWT_SECRET]]
+POSTGRES_PASSWORD=[[MYAPP_POSTGRES_PASSWORD]]
+JWT_SECRET=[[MYAPP_JWT_SECRET]]
 """
 ```
 
@@ -160,10 +160,10 @@ Komodo side: create a service user (`github-ci`) whose only permission is Execut
 ```json
 {
   "tagOwners": { "tag:ci": ["autogroup:admin"] },
-  "hosts": { "cube": "<CUBE_TAILNET_IP>" },
+  "hosts": { "server": "<SERVER_TAILNET_IP>" },
   "acls": [
     { "action": "accept", "src": ["autogroup:member"], "dst": ["*:*"] },
-    { "action": "accept", "src": ["tag:ci"], "dst": ["cube:9120"] }
+    { "action": "accept", "src": ["tag:ci"], "dst": ["server:9120"] }
   ]
 }
 ```
@@ -187,7 +187,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      KOMODO: http://cube:9120
+      KOMODO: http://<server>:9120
       KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
       KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
     steps:
@@ -219,15 +219,15 @@ The polling loop matters. Without it the job goes green as soon as Komodo accept
 
 ### 6. Build images in the app repos, pin tags here
 
-The homelab repo never builds anything. Each app repo has its own workflow that pushes versioned images to GHCR, for example `home-inventory-api:1.0.<run_number>` plus a `sha-<short>` tag. The compose file in the homelab repo pins an exact version:
+The homelab repo never builds anything. Each app repo has its own workflow that pushes versioned images to GHCR, for example `myapp-api:1.0.<run_number>` plus a `sha-<short>` tag. The compose file in the homelab repo pins an exact version:
 
 ```yaml
 services:
   app:
-    image: ghcr.io/your-user/home-inventory-api:1.0.2
+    image: ghcr.io/your-user/myapp-api:1.0.2
     restart: unless-stopped
     environment:
-      - DATABASE_URL=postgres://inventory:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/inventory
+      - DATABASE_URL=postgres://myapp:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/myapp
       - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET}
 ```
 
@@ -260,13 +260,3 @@ Upgrading means changing one line in Git, and rolling back means reverting it. T
 ```
 
 The rules auto-merge bumps to my own images, because those have already passed CI in their own repo. Third-party major upgrades wait on the dependency dashboard until I approve them. Komodo itself stays on its `:2` tag and is excluded from Renovate, since I'd rather upgrade the controller by hand.
-
-## What I'd do differently, and what's next
-
-- **No `:latest` anywhere.** Two stacks still use floating tags. The docs site is rebuilt on each push and force-redeployed by a second trigger in the workflow, and the tunnel image is tagged `latest`. Both work, but they're the two places where Git doesn't say exactly what's running. The fix is to pin the `sha-` tag or a digest and let Renovate bump it like everything else.
-- **Turn on `delete = true`** once every app has moved off Unraid templates, so removing a stack from Git actually removes it.
-- **Get Renovate running before writing rules for it.** The config is in the repo, but so far my bumps have been one-line PRs I open myself after cutting an app release. That works and still goes through review, but it's the part of the loop that isn't automated yet.
-- **Backups belong in Git too.** Right now "back up before a risky change" is a rule I follow by hand. A scheduled Komodo procedure that dumps databases would be the next step.
-- **Migrate the rest one at a time**, stateful services last and only after a tested dump and restore.
-
-The broader lesson: you don't need Kubernetes to get most of what GitOps gives you. A declarative controller, one repo, and a reconcile loop are enough on a single host.
