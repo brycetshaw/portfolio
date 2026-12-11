@@ -1,0 +1,161 @@
+---
+title: "Reverse proxy and DNS as code: Caddy and Pi-hole under GitOps"
+summary: "Replacing Nginx Proxy Manager with a Caddyfile and moving Pi-hole's settings into environment variables, so every route and local DNS record lives in Git, one route table serves both LAN and tunnel traffic, and CI keeps the lists in step."
+date: 2026-12-11
+order: 5
+series: "Homelab"
+tags: ["Caddy", "Pi-hole", "DNS", "GitOps", "Komodo", "Cloudflare", "CI"]
+---
+
+[Home network: Pi-hole, Nginx Proxy Manager and Tailscale](/projects/homelab-networking) describes the split-horizon setup. Its weak spot was that the two most important pieces, the reverse proxy and local DNS, were configured by clicking through web UIs. Their state lived in a SQLite database and a TOML file on the server, outside the GitOps flow from [GitOps for a single Docker host with Komodo](/projects/homelab-gitops-komodo). This post covers moving both into Git.
+
+## What changed
+
+| Before | After |
+|---|---|
+| Nginx Proxy Manager, routes in its database | Caddy, routes in a Caddyfile in Git |
+| Pi-hole records and upstreams set in the UI | Pi-hole settings as `FTLCONF_*` environment variables in the compose file |
+| Both deployed as Unraid templates | Both deployed by Komodo like every other stack |
+| cloudflared sent each public hostname straight to its backend | cloudflared sends every public hostname to Caddy |
+| Only some public names had a local DNS record | Every public name resolves locally, so home traffic never leaves the house |
+
+```mermaid
+flowchart LR
+  lan["LAN client"] -->|"DNS"| ph["Pi-hole: listed names = server"]
+  lan -->|"HTTPS"| caddy["Caddy: wildcard cert, one route per host"]
+  net["Internet client"] --> cf["Cloudflare edge + Access"]
+  cf -->|"tunnel"| cfd["cloudflared"]
+  cfd -->|"HTTPS, SNI = host"| caddy
+  caddy --> apps["Containers and host apps"]
+```
+
+Caddy is now the only place that knows which backend serves which hostname. The tunnel config only decides which names are public.
+
+## Why Caddy
+
+NPM has no config file, so there is nothing to put in Git. I compared Caddy and Traefik:
+
+- **Caddy**: a route is two lines and HTTPS needs no configuration. The catch is that DNS-01 challenges for a wildcard certificate need the Cloudflare DNS plugin, which isn't in the official image.
+- **Traefik**: the official image includes Cloudflare DNS, and it reloads its route file live. Each host takes a router and a service, about four times the YAML.
+
+For about 15 hostnames I chose readability. The plugin costs a short Dockerfile and a GitHub Actions workflow that builds it into a private registry:
+
+```dockerfile
+ARG CADDY_VERSION=<pinned-version>
+FROM caddy:${CADDY_VERSION}-builder AS build
+ARG CLOUDFLARE_PLUGIN=<commit-sha>   # pin the plugin too
+RUN xcaddy build --with github.com/caddy-dns/cloudflare@${CLOUDFLARE_PLUGIN}
+FROM caddy:${CADDY_VERSION}
+COPY --from=build /usr/bin/caddy /usr/bin/caddy
+```
+
+The workflow's PR job builds the image and fails unless `caddy list-modules` includes `dns.providers.cloudflare`. Only the job on `main` has write access to the registry.
+
+## The Caddyfile
+
+One site block covers the whole domain. Each app gets a matcher and a handler:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static 172.16.0.0/12
+		client_ip_headers Cf-Connecting-Ip X-Forwarded-For
+	}
+}
+
+*.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_DNS_TOKEN}
+	}
+
+	@photos host photos.example.com
+	handle @photos {
+		reverse_proxy photos-server:2283
+	}
+
+	@media host media.example.com
+	handle @media {
+		reverse_proxy host.docker.internal:8096
+	}
+
+	handle {
+		respond "unknown host" 404
+	}
+}
+```
+
+Notes from getting this right:
+
+- **Use a scoped token.** The DNS token has Zone, DNS, Edit on one zone and nothing else. I tested it against an Access endpoint and got a refusal, which is the result you want. It lives in the deployer's secret store and reaches the container as an environment variable.
+- **Trust only Docker networks.** `private_ranges` would also trust the whole LAN, which lets any device spoof `X-Forwarded-For`. Narrowing it to the Docker range means only cloudflared's forwarded headers are believed.
+- **Use container names for containers on the shared network.** Apps still run from Unraid templates go through `host.docker.internal` with `extra_hosts: host-gateway`. That didn't work for the Unraid web UI, because its nginx only listens on specific host addresses and not on the Docker gateway. A reviewer found that by curling from a throwaway container on the same network, before cutover.
+- **Keep addresses out of Git.** The few backends that need an address (a VM, the server's own web UI, Pi-hole's UI) read it from deployer variables, e.g. `{$VM_IP}`.
+
+## Pi-hole settings in environment variables
+
+Pi-hole v6 reads any setting from an `FTLCONF_` environment variable and makes it read-only in the UI, so Git always wins:
+
+```yaml
+services:
+  pihole:
+    image: pihole/pihole:<pinned-tag>
+    networks:
+      br0:
+        ipv4_address: ${PIHOLE_IP:?}
+    environment:
+      FTLCONF_dns_upstreams: "<resolver-1>;<resolver-2>"
+      FTLCONF_dns_listeningMode: LOCAL
+      FTLCONF_misc_dnsmasq_lines: ""
+      FTLCONF_dns_hosts: "\
+        ${SERVER_IP:?} photos.example.com;\
+        ${SERVER_IP:?} media.example.com;\
+        ${SERVER_IP:?} admin.example.com"
+```
+
+What I learned:
+
+- **Avoid a wildcard if the apex has a record.** I planned a single `address=/example.com/<server>` line. The zone has an apex record that doesn't point at the server, and dnsmasq's `address=` matches the apex as well as every subdomain. So the list is explicit.
+- **Clear what you replace.** The old container had left `misc.dnsmasq_lines` overrides in its data volume, with hard-coded addresses. Reusing the volume would have kept them, invisible to Git. Setting the variable to an empty string clears them.
+- **`${VAR:?}`, not `${VAR}`.** If the variable is missing, Compose otherwise substitutes an empty string and Pi-hole gets records like `" photos.example.com"`. With `:?` the deploy fails instead.
+- **Blocklists aren't settings.** Adlists live in Pi-hole's gravity database, not in its config. A Komodo post-deploy hook runs a short script that upserts the list from `adlists.txt` with `pihole-FTL sqlite3`, deletes any list that isn't in the file, and rebuilds gravity.
+
+## One route table, checked in CI
+
+Pointing the tunnel at Caddy means each backend is written once:
+
+```yaml
+originRequest:
+  matchSNItoHost: true   # SNI = request host, so Caddy serves the right cert
+
+ingress:
+  - hostname: photos.example.com
+    service: https://caddy:443
+  - service: http_status:404
+```
+
+`matchSNItoHost` makes cloudflared send the request's hostname as SNI and verify Caddy's certificate against it. The certificate is a public Let's Encrypt wildcard, so no `noTLSVerify` is needed.
+
+Three files now have to agree: the tunnel ingress, the Caddyfile and Pi-hole's record list. An 80-line standard-library Python script in CI fails the PR unless, for every public hostname:
+
+- the ingress rule points at Caddy and nowhere else,
+- the Caddyfile has a `host` matcher for it,
+- Pi-hole has a well-formed `<ip> <host>` entry for it.
+
+Review found two bugs in this script, in separate rounds. The first: an ingress rule written with `service:` before `hostname:` slipped through. The second: a Pi-hole entry missing its `;` merged with the next one into a single garbage record, and the check still passed. Both now fail.
+
+## Cutover
+
+Each step was a PR with a written rollback, and the old containers stayed stopped but not deleted.
+
+1. Run Caddy beside NPM on spare ports, get the certificate, and curl every hostname with `--resolve`. The server's own web UI already held one of those ports, so the first deploy would have failed. A reviewer caught that before merge.
+2. Stop NPM, remove it from Unraid's autostart list, and give Caddy 80/443 (plus 443/udp for HTTP/3).
+3. Swap Pi-hole for the Komodo stack on the same address and data volume.
+4. Point the tunnel at Caddy and check every public hostname through the Cloudflare edge, including that Access-protected apps still prompt for login.
+
+Step 3 has a trap. My workstation uses Pi-hole, so stopping Pi-hole before merging the PR meant the merge couldn't reach GitHub. Merge first, then stop the old container and deploy. The deployer's host uses the router's resolver, so it can still pull.
+
+## Trade-offs
+
+- **Single point of failure.** If Caddy is down, every app is down on the LAN and on the internet. Before, the tunnel reached apps directly. For a homelab, one place to look is worth it.
+- **Edge policies don't apply on the LAN.** At home, requests go straight to Caddy, so edge policies like Cloudflare Access don't apply. Apps that need protection on the LAN need their own login.
+- **Two edits per new hostname.** Pi-hole's explicit list is one more file to touch. The CI check makes forgetting it a failed PR rather than a silent bug.
