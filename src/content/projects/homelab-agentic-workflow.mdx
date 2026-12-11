@@ -1,0 +1,119 @@
+---
+title: "Running a homelab with coding agents: primitives, plans and a review gate"
+summary: "How I set up Claude Code to operate my homelab: a compact CLI instead of raw SSH, skills for repeatable procedures, subagents with narrow roles, hooks that enforce the rules that matter, and a coordinator loop that plans, delegates, reviews and verifies."
+date: 2026-12-11
+order: 6
+series: "Homelab"
+tags: ["AI agents", "Claude Code", "Automation", "GitOps", "Code review", "Platform engineering"]
+links:
+  - label: "Agentic Dev workshop by Udit Bhide"
+    href: "https://duplicateguid.github.io/agentic-dev/workshop/index.html"
+---
+
+Most changes to my homelab are now made by Claude Code. I review the plan, answer the questions only I can answer, and read the report. Most of the ideas in this setup come from Udit Bhide's [Agentic Dev workshop](https://duplicateguid.github.io/agentic-dev/workshop/index.html). It teaches four primitives for working with agents and a way to coordinate several of them. This post is how I applied it to an operations repo rather than an application codebase.
+
+## The problem
+
+The early sessions worked, but they were wasteful and occasionally risky:
+
+- **Raw output filled the context.** About 980 `ssh server '...'` calls, counted across past session transcripts, each dumping raw `docker` or API output. The model spent its context reading logs instead of reasoning.
+- **Procedures lived in my head.** Deploying a change, exposing a service or triaging an outage were redone from scratch each time, slightly differently.
+- **Rules were only text.** "Ask before deleting data" was a line in a markdown file. In a mode where tools run without prompts, text is a suggestion.
+- **One long session did everything.** Research, implementation and review shared one context, so the agent reviewed its own work after reading its own reasoning.
+
+## The four primitives
+
+The workshop sorts guidance into four primitives and puts each piece where it costs least and works best. Here is how each one shows up in the repo.
+
+| Primitive | What it is | In my homelab |
+|---|---|---|
+| `CLAUDE.md` and rules | Always-loaded instructions | Operating notes, hard rules (what needs asking first), and a path-scoped rule that only loads when editing stack files |
+| Skills | Procedures loaded on demand | `lab` (server ops), `ship-stack` (change to verified deploy), `triage` (DNS to edge to proxy to container), `new-service` |
+| Subagents | Separate contexts with a narrow role and their own model | A read-only server scout, a planner, workers and a reviewer |
+| Hooks | Code that runs on tool calls | A guard that blocks the commands I never want run unattended |
+
+### A CLI with a skill instead of raw access
+
+The highest-value change was a short shell script, `lab`, that wraps SSH, Docker and the deployer's API. Every subcommand prints a few lines instead of a page:
+
+```text
+lab ps <regex>          problems sorted first
+lab logs <ctr> [15m]    80 lines max
+lab inspect <ctr>       image, health, mounts, networks, compose project
+lab reconcile           apply Git now, print stage results
+lab url https://...     check from the workstation and from inside the proxy network
+lab secret get <name>   from the OS keychain, only ever inside $(...)
+```
+
+A skill teaches the agent when to use each command. This is the workshop's "MCP server versus CLI with a skill" trade-off. For one server and one operator, a CLI is easier to build, test by hand, and use myself.
+
+Secrets never pass through the chat. I add one with `lab secret set <name> --clip`. The agent uses values only inside command substitutions, and a hook blocks anything that would print a secret file.
+
+### Hooks for the rules that must hold
+
+The guard is a `PreToolUse` hook on shell commands. It enforces four rules:
+
+1. Never print a secret file.
+2. Never write into the deployer's checkout on the server; change Git instead.
+3. No volume deletes, prunes with `--volumes`, or `DROP`/`TRUNCATE`, unless the command carries an approval marker I've explicitly allowed.
+4. No force-push to `main`.
+
+I tested it against 24 commands pulled from my own session history, ranging from obviously fine to obviously not, before turning it on.
+
+### Subagents with narrow jobs
+
+| Role | Model | Can do |
+|---|---|---|
+| Scout | mid-size, low effort | Read-only server investigation; returns at most 15 lines of evidence |
+| Planner | large | Writes a plan file; doesn't implement |
+| Worker | mid-size | Implements one plan block on its own branch in its own worktree; never merges or deploys unless the brief says so |
+| Reviewer | large, high effort | Reads the diff and the brief, never the author's reasoning; ends with `VERDICT: ready` or `changes needed` |
+
+Subagents start cold, so a brief has to carry everything: goal, owned paths, base branch, the facts that matter, the verifier command, and what to hand back. Writing that brief is most of the coordinator's job, and it's where vague requests get caught.
+
+## The loop
+
+```mermaid
+flowchart TD
+  req["Request"] --> plan["Plan file: blocks, owned paths, verifier, status table"]
+  plan --> ok{"Approved?"}
+  ok -->|yes| delegate["Coordinator briefs workers, in parallel when paths don't overlap"]
+  delegate --> verify["Worker runs its verifier, opens a PR"]
+  verify --> review["Fresh-context reviewer"]
+  review -->|changes needed| delegate
+  review -->|ready| ship["Merge, deploy, verify live"]
+  ship --> status["Update status table with evidence"]
+  status --> delegate
+```
+
+Rules that keep it honest:
+
+- **The plan file is the state.** Each block has an owner, dependencies, a verifier and a status row with evidence: PR number, merge commit, command output. After a context reset, or in a new session, the coordinator resumes from the table, not from memory.
+- **Done means verified.** "Deployed" means the new image is running and healthy and the URL answers. "The push went through" doesn't count. Anything not checked is reported as unverified.
+- **Nobody reviews their own work.** The reviewer gets the brief and the diff, nothing else. At most two fix rounds, then the block is marked blocked and I'm asked.
+- **Don't wait inside a turn.** No sleep loops. CI watches and long server jobs run in the background, and the coordinator is woken when they finish.
+- **Authority is explicit.** The plan records what I allowed, for example "may merge and deploy", "PRs only" or "ask before each cutover", and the coordinator follows it.
+
+## What it caught
+
+The first real run was moving my reverse proxy and DNS into Git ([write-up](/projects/homelab-proxy-dns-as-code)): six blocks, eight PRs, three live cutovers. The reviewers found problems that would otherwise have surfaced in production:
+
+- The new proxy's temporary port clashed with the hypervisor's own web UI, so the first deploy would have failed.
+- One backend wasn't reachable through the Docker host gateway. The reviewer tested reachability from a throwaway container on the real network.
+- Stale DNS overrides with hard-coded addresses would have survived in a reused data volume, invisible to Git.
+- The CI consistency check passed a malformed record and a reordered config rule. Both now fail.
+- A docs runbook step would have produced a broken DNS record if followed literally.
+
+It also made mistakes:
+
+- A background watcher the coordinator wrote to wait for CI and then merge didn't check the result, and merged a PR with a red build. The fix was trivial. The lesson went into the plan's log: watchers report, they don't merge.
+- The first DNS cutover attempt stopped the old resolver before merging, which cut the workstation off from GitHub. I restored it within a minute and changed the order.
+
+## What I'd tell someone starting
+
+- Start with the CLI. Compact output pays off on every call and helps humans too.
+- Put a rule in a hook only if breaking it would be expensive. Everything else can stay text.
+- Give reviewers less context, not more. Their value is that they don't share the author's assumptions.
+- Make verification part of the definition of done, and make the agent quote the command and its output.
+
+The four primitives, the MCP-versus-CLI trade-off, custom subagent roles, choosing models per role, and coordinating fleets of subagents in worktrees all come from Udit Bhide's [Agentic Dev workshop](https://duplicateguid.github.io/agentic-dev/workshop/index.html). I adapted it to infrastructure, where "the tests pass" isn't enough and the verifier is a live check against a running server.

@@ -7,6 +7,8 @@ series: "Homelab"
 tags: ["Networking", "DNS", "Pi-hole", "Tailscale", "Nginx Proxy Manager"]
 ---
 
+> **Update, 2026-12-11:** Nginx Proxy Manager has since been replaced by Caddy, and Pi-hole's settings now live in Git. See [Reverse proxy and DNS as code](/projects/homelab-proxy-dns-as-code). The DNS and Tailscale parts below still apply.
+
 I want one name per app that works everywhere: on home Wi-Fi, on my laptop at a coffee shop, and, for the few apps that are public, on anyone's phone. I also want the admin UIs to have no public presence at all, and I don't want home traffic to leave the house just to come back down a tunnel. Three pieces do that on my Unraid server: Pi-hole for local DNS, Nginx Proxy Manager (NPM) for TLS and routing, and Tailscale for remote access.
 
 This is the third homelab write-up. [GitOps for a single Docker host with Komodo](/projects/homelab-gitops-komodo) covers how the containers are deployed, and [Public services through a Cloudflare Tunnel, managed with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu) covers the public path.
