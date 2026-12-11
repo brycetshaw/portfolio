@@ -1,0 +1,170 @@
+---
+title: "Keeping a self-hosted site up when the server is down: a Cloudflare Worker with a GitHub Pages fallback"
+summary: "A Cloudflare Worker in front of my self-hosted portfolio proxies to the home server and, if it fails, serves the same path from a GitHub Pages copy. How it works, how it is managed in OpenTofu, and the redirect and split-DNS problems I hit."
+date: 2026-12-11
+order: 7
+series: "Homelab"
+tags: ["Cloudflare Workers", "GitHub Pages", "OpenTofu", "Failover", "Caddy", "GitOps", "CI"]
+links:
+  - label: "Portfolio source"
+    href: "https://github.com/brycetshaw/portfolio"
+---
+
+This portfolio is served from my home server: a Cloudflare Tunnel to Caddy to an nginx container, as described in [Reverse proxy and DNS as code](/projects/homelab-proxy-dns-as-code) and [Cloudflare Tunnel with OpenTofu](/projects/homelab-cloudflare-tunnel-opentofu). It is also linked from job applications, so "the server is rebooting" is a bad reason for it to be down. This post covers the failover I added: a Worker that falls back to a static copy on GitHub Pages.
+
+## Design
+
+A Cloudflare Worker bound to the route `portfolio.skeenahub.ca/*` runs at Cloudflare's edge, so it keeps running when the house is offline. It proxies every request to the normal origin. If the origin fails, it fetches the same path from the Pages copy and returns that.
+
+```mermaid
+flowchart LR
+  v["Visitor"] --> w["Cloudflare edge: Worker"]
+  w -->|"GET/HEAD, 6 s timeout"| t["Tunnel"]
+  t --> c["Caddy"]
+  c --> n["nginx container"]
+  n -->|"2xx-4xx"| w
+  t -.->|"5xx, error or timeout"| w
+  c -.->|"502: container down"| w
+  w -.->|"fallback, 8 s timeout"| gp["GitHub Pages copy"]
+```
+
+The rules:
+
+- **GET and HEAD only.** Other methods pass straight through.
+- **Fallback triggers.** Any 5xx, a thrown fetch, or a timeout. Caddy returns 502 when the container is down. Cloudflare returns 530 when the tunnel or server is unreachable. Both count.
+- **Proxy, don't redirect.** The visitor's URL never changes, and nothing needs to know there is a second host.
+- **`X-Served-From` header.** `origin`, `github-pages`, or `origin-error` (both failed). This makes the behaviour observable.
+- **Security headers re-added.** nginx sets the CSP and related headers; Pages doesn't. The Worker adds them to fallback responses so the two paths match.
+- **`no-store` on fallback HTML.** When the origin comes back, the next request goes to it. Recovery is immediate rather than waiting for a cache.
+
+## The Pages copy
+
+A `pages.yml` workflow builds the same Astro static site and publishes it to GitHub Pages. It runs on `v*` tags. The server runs the image pinned to a release tag, so building from tags keeps the copy matching what the server serves. The workflow also has a `workflow_dispatch` input named `ref`, because an older tag predates the workflow file and can't trigger it on its own.
+
+There is no custom domain on the Pages site, on purpose. Setting one would claim the hostname and fight with the tunnel.
+
+That leaves a trade-off. The site is built with `base: '/'`, but Pages serves it under `/portfolio/`. Browsed directly on `github.io`, absolute links like `/photos/` and `/_astro/...` break. The Worker maps `/x` to `/portfolio/x`, so through the Worker every link works. I accepted a copy that looks broken on its own address because nobody should see that address.
+
+## The Worker
+
+The core handler, trimmed to the main path:
+
+```js
+const PAGES_BASE = 'https://brycetshaw.github.io/portfolio';
+
+export function mapPath(pathname, search = '') {
+  return PAGES_BASE + pathname + search;
+}
+
+// statusOrError: an HTTP status number, or an Error (thrown fetch / timeout)
+export function shouldFallback(statusOrError, method = 'GET') {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (statusOrError instanceof Error) return true;
+  return typeof statusOrError === 'number' && statusOrError >= 500;
+}
+
+export default {
+  async fetch(request) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return fetch(request);
+
+    let origin;
+    try {
+      origin = await fetchOrigin(request);          // 6 s AbortController timeout
+      if (!shouldFallback(origin.status, request.method)) {
+        return withHeaders(origin, { 'X-Served-From': 'origin' });
+      }
+    } catch {
+      // thrown or timed out: fall through to Pages
+    }
+
+    try {
+      return await fromPages(new URL(request.url), request);  // 8 s timeout
+    } catch (err) {
+      const extra = { 'X-Served-From': 'origin-error', 'X-Failover-Error': errorHeader(err) };
+      if (origin) return withHeaders(origin, extra);   // show the origin's own error
+      return new Response('Bad gateway', { status: 502, headers: extra });
+    }
+  },
+};
+```
+
+`fromPages` fetches `mapPath(...)`, copies the response, sets `X-Served-From: github-pages`, adds the security headers, and sets `Cache-Control: no-store` on HTML. If Pages also fails, the visitor gets the origin's error if there was one, so the failure is no worse than before.
+
+## Managed with OpenTofu
+
+The script and route are two resources, next to the existing DNS and Access config. This uses the Cloudflare provider v4:
+
+```hcl
+resource "cloudflare_workers_script" "portfolio_failover" {
+  account_id         = local.account_id
+  name               = "portfolio-failover"
+  module             = true               # ES module syntax (export default)
+  compatibility_date = "2026-12-01"
+  content            = file("${path.module}/workers/portfolio-failover.js")
+}
+
+resource "cloudflare_workers_route" "portfolio_failover" {
+  zone_id     = local.zone_id
+  pattern     = "portfolio.skeenahub.ca/*"
+  script_name = cloudflare_workers_script.portfolio_failover.name
+}
+```
+
+`module = true` is required for `export default`. Without it Cloudflare treats the file as a service-worker script. Pinning `compatibility_date` keeps runtime behaviour from changing under you.
+
+A push to `main` applies it through GitHub Actions. A PR runs `tofu plan`, plus a small `node:test` file covering the pure helpers (`mapPath`, `shouldFallback`, `rewriteLocation`). Those are the parts where a typo would silently break the fallback, and they need no Cloudflare access to test. To turn the failover off, delete the route resource and push.
+
+## Gotchas
+
+### fetch() follows redirects in Workers
+
+Workers' `fetch()` follows redirects by default. GitHub Pages answers `/photos` with a 301 to `/photos/`. Followed silently, the Worker would return the page at the wrong URL, and relative links on it would resolve against the wrong base.
+
+The fix is `redirect: 'manual'`. The Worker then sees the 301 and passes it on, after rewriting the `Location` from `github.io/portfolio/...` back to the site's own host:
+
+```js
+export function rewriteLocation(loc, base, requestOrigin) {
+  const u = new URL(loc, base);                       // handles relative Locations
+  if (u.host !== 'brycetshaw.github.io') return loc;  // leave other hosts alone
+  const path = u.pathname.replace(/^\/portfolio(?=\/|$)/, '') || '/';
+  return requestOrigin + path + u.search + u.hash;
+}
+```
+
+Parsing with `new URL(loc, base)` matters because a `Location` header can be relative. String matching on the host would miss those.
+
+### My first test "failed"
+
+I stopped the container and ran `curl`. It returned Caddy's 502 with `server: Caddy`, not the fallback page. It looked like the Worker wasn't running.
+
+The Worker was fine. My network uses split DNS: Pi-hole answers the hostname with the server's LAN address, so requests from home never reach Cloudflare and never run the Worker. A response that went through Cloudflare says `server: cloudflare`. Mine said Caddy.
+
+To test the way a visitor connects, resolve the name through a public resolver:
+
+```sh
+curl -sI --resolve portfolio.skeenahub.ca:443:$(dig +short @1.1.1.1 portfolio.skeenahub.ca | head -1) \
+  https://portfolio.skeenahub.ca/
+```
+
+A phone on cellular also works. The consequence is that at home the failover is invisible. It protects visitors from outside, who are the ones who matter.
+
+### Make the Worker's presence visible
+
+Adding `X-Served-From: origin` to normal responses is what let me confirm the Worker was live before breaking anything. If you build something like this, add a header on the healthy path too. Otherwise the only evidence it works is an outage.
+
+## Verification
+
+With the container stopped, from outside the LAN:
+
+- `/` returned 200 with `x-served-from: github-pages`.
+- CSS and images returned 200.
+- `/photos` returned 301 to `https://portfolio.skeenahub.ca/photos/`.
+- An unknown path returned Pages' 404.
+
+After restarting the container, `x-served-from` went back to `origin`. I then checked the site from my phone over cellular.
+
+## Limits
+
+- **Cloudflare down means site down.** It already was, because the tunnel depends on it. The Worker doesn't add a dependency, but it doesn't remove one.
+- **The fallback is the last tagged release.** It is a static copy, so anything not yet tagged isn't in it.
+- **Only GET and HEAD fall back.** That is fine for a static site and wrong for an app with writes.
